@@ -3,6 +3,7 @@ package proxy
 import (
 	"bufio"
 	"bytes"
+	"compress/gzip"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -117,7 +118,20 @@ func (h *Handler) ResponseApiHandler(c *gin.Context) {
 }
 
 func (h *Handler) handleBufferedResponse(c *gin.Context, resp *http.Response, input any, inputOK bool) {
-	body, err := io.ReadAll(io.LimitReader(resp.Body, int64(h.maxBytes)+1))
+	contentEncoding := resp.Header.Get("Content-Encoding")
+	var reader io.ReadCloser
+	if strings.Contains(strings.ToLower(contentEncoding), "gzip") {
+		// Decompress gzip content
+		gzipReader, err := gzip.NewReader(resp.Body)
+		if err != nil {
+			return
+		}
+		defer gzipReader.Close()
+		reader = gzipReader
+	} else {
+		reader = resp.Body
+	}
+	body, err := io.ReadAll(io.LimitReader(reader, int64(h.maxBytes)+1))
 	if err != nil {
 		return
 	}
@@ -132,10 +146,14 @@ func (h *Handler) handleBufferedResponse(c *gin.Context, resp *http.Response, in
 		return
 	}
 
-	record, ok := buildCompletedRecord(body, input)
-	if ok {
-		h.logger.Enqueue(record)
+	//record, ok := buildCompletedRecord(body, input)
+	var record = make(map[string]any)
+	err = json.Unmarshal(body, &record)
+	if err != nil {
+		return
 	}
+	record["input"] = input
+	h.logger.Enqueue(record)
 }
 
 func (h *Handler) handleStreamingResponse(c *gin.Context, resp *http.Response, input any) {
@@ -195,10 +213,7 @@ func buildCompletedRecord(body []byte, input any) (map[string]any, bool) {
 	}
 
 	envelope.Response["input"] = input
-	return map[string]any{
-		"type":     envelope.Type,
-		"response": envelope.Response,
-	}, true
+	return envelope.Response, true
 }
 
 func (h *Handler) forward(c *gin.Context, body io.Reader) (*http.Response, error) {
