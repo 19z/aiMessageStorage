@@ -2,44 +2,75 @@
 
 ## Project Overview
 
-This repository is a small Go HTTP proxy for LLM APIs. It forwards requests under `/v1/*` to an upstream base URL, returns the upstream response to the client, and writes one JSONL training/logging record per request.
+This repository is a small Go reverse proxy for LLM-style HTTP APIs.
 
-The service is intentionally compact:
+The current codebase is narrower than the previous documentation suggested:
 
-- `main.go` loads config, builds the server, starts `http.Server`, and handles graceful shutdown.
-- `internal/app/server.go` wires Gin routes, the async log writer, and the proxy handler.
-- `internal/config/config.go` reads environment variables and validates runtime settings.
-- `internal/proxy/` contains the main request forwarding, buffered/streaming response handling, request/response parsing, and record shaping.
-- `internal/logging/writer.go` appends JSONL records into per-day files under `logs/`.
+- It exposes `GET /healthz`.
+- It proxies `ANY /v1/*path` to `UPSTREAM_BASE_URL`.
+- It only performs structured logging for `POST /v1/responses`.
+- Other `/v1/*` endpoints are forwarded transparently and are not persisted to disk.
 
-Current tests live in `internal/proxy/handler_test.go` and focus on proxy behavior, streaming aggregation, error logging, and raw capture behavior.
+Main files:
 
-## What The Service Does
+- `main.go` loads config, creates the app server, starts `http.Server`, and handles graceful shutdown.
+- `internal/app/server.go` wires Gin, health route, proxy route, and log writer.
+- `internal/config/config.go` loads environment variables and validates runtime settings.
+- `internal/proxy/handler.go` contains all request forwarding, `/v1/responses` parsing, SSE handling, and log record creation.
+- `internal/logging/writer.go` appends daily JSONL files and archives previous day files into a zip file.
+- `internal/proxy/handler_test.go` covers forwarding, `/v1/responses` logging, SSE completion logging, and historical log archiving.
 
-The server exposes:
+## Actual Runtime Behavior
 
-- `GET /healthz` for health checks.
-- `ANY /v1/*path` for upstream proxying.
+### Routes
 
-For proxied traffic it:
+- `GET /healthz` returns `{"status":"ok"}` with HTTP 200.
+- `ANY /v1/*path` forwards the request upstream.
 
-1. Reads and preserves the full incoming request body.
-2. Forwards the request to `UPSTREAM_BASE_URL + original /v1/... path`.
-3. Copies most headers through, while stripping hop-by-hop headers.
-4. Streams SSE responses directly to the client when `Content-Type` is `text/event-stream`.
-5. Captures request/response bodies up to `MAX_CAPTURE_BYTES`.
-6. Writes a structured JSONL record with parsed `input`, `reasoning`, `output`, `tools`, `usage`, timing, headers, and raw body snapshots.
+### Generic `/v1/*` proxy behavior
 
-Known provider-aware parsing exists for:
+For requests other than `POST /v1/responses`, the handler:
 
-- OpenAI `POST /v1/responses`
-- OpenAI `POST /v1/chat/completions`
-- OpenAI `POST /v1/completions`
-- Anthropic-style `POST /v1/messages`
+1. Builds the target URL from `UPSTREAM_BASE_URL + original path + original query`.
+2. Copies request headers except hop-by-hop headers.
+3. Sends the request upstream with the original method and body stream.
+4. Copies upstream response headers except hop-by-hop headers.
+5. Returns upstream status code and body to the client.
+6. Does not write a log record.
 
-Unknown endpoints are still proxied and logged, but parsing falls back to `raw_only`.
+### Special handling for `POST /v1/responses`
 
-## Runtime Configuration
+`POST /v1/responses` is the only endpoint with additional processing:
+
+1. The full request body is read into memory and limited by `MAX_CAPTURE_BYTES`.
+2. The request body must be valid JSON and include an `input` field.
+3. The upstream request is sent with the buffered body.
+4. If the upstream response is a normal JSON body, the service logs it only when it is a successful `response.completed` payload whose nested `response.status` is `completed` and whose nested `response.error` is `null`.
+5. If the upstream response is `text/event-stream`, the service forwards chunks to the client immediately and only logs the SSE event whose `event:` is `response.completed`.
+6. The stored record is intentionally minimal:
+   - top-level `type`
+   - top-level `response`
+   - the original request `input` injected into `response.input`
+
+The current implementation does not parse or persist chat completions, completions, Anthropic messages, token usage summaries, timing metadata, raw body snapshots, or tool-call reconstruction beyond the final completed response object.
+
+## Logging Behavior
+
+Current log behavior is simple and specific:
+
+- Log files are written to `LOG_DIR/YYYY-MM-DD.jsonl`.
+- Each line is a single JSON object.
+- Writes are queued through a buffered channel.
+- If the queue is full, the handler falls back to synchronous disk write.
+- Before each write, any older `.jsonl` files in `LOG_DIR` are moved into `LOG_DIR/history.zip`.
+
+Important current details:
+
+- The archive filename is literally `history.zip` in the current code. This looks like a typo, but it is part of the observed behavior and is covered by tests.
+- Archiving happens on write, not on a separate background schedule.
+- Only historical `.jsonl` files are archived; the current day file stays as a plain JSONL file.
+
+## Configuration
 
 Required:
 
@@ -54,83 +85,74 @@ Optional:
 - `LOG_QUEUE_SIZE` default `1024`
 - `MAX_CAPTURE_BYTES` default `4194304`
 
+Validation currently enforced by `internal/config/config.go`:
+
+- `UPSTREAM_BASE_URL` must be present and parse as a URL.
+- `LOG_QUEUE_SIZE` must be greater than `0`.
+- `MAX_CAPTURE_BYTES` must be greater than `0`.
+- `REQUEST_TIMEOUT` must parse as a Go duration string.
+
 ## Common Commands
 
-Run locally:
+Run locally on Windows `cmd`:
 
-```bash
+```bat
 set UPSTREAM_BASE_URL=https://your-upstream.example
 go run .
 ```
 
 Run tests:
 
-```bash
+```bat
 go test ./...
 ```
 
 Format code:
 
-```bash
-gofmt -w .
+```bat
+gofmt -w main.go internal\app\server.go internal\config\config.go internal\proxy\handler.go internal\logging\writer.go internal\proxy\handler_test.go
 ```
 
-## Logging Contract
+## Design Constraints
 
-Each proxied request produces one JSON object written as a single line into:
+When changing this project, preserve these current contracts:
 
-- `logs/YYYY-MM-DD.jsonl`
-
-Important record fields:
-
-- top-level request metadata such as `request_time`, `method`, `endpoint`, `status_code`, `stream`
-- parsed semantic fields: `model`, `input`, `reasoning`, `output`, `tools`, `usage`
-- timing fields: `first_token_ms`, `total_ms`, `tokens_per_second`
-- raw capture fields for request/response body, either plain text or base64
-- `meta` with upstream URL, content types, truncation flags, capture sizes, parse mode, and completion time
-
-Keep this log schema stable unless the task explicitly requires changing downstream data consumers too.
-
-## Important Implementation Notes
-
-- `internal/proxy/handler.go` reads the entire inbound request body before forwarding. Be careful with any change that could break body reuse, large payload handling, or content-length behavior.
-- Streaming capture is incremental. `internal/proxy/stream.go` both forwards chunks to the client and reconstructs structured output/tool usage from SSE events.
-- `tokens_per_second` depends on `usage` plus first-token timing. If you alter timing or usage parsing, update tests accordingly.
-- `internal/logging/writer.go` is intentionally simple: buffered channel with sync fallback when the queue is full, plus per-write file open/append.
-- The repository currently is not in a Git worktree in this environment, so do not rely on Git metadata for automation.
-
-## Change Guidance For Future Agents
-
-When modifying this project:
-
-- Preserve transparent proxy behavior first. Clients must continue receiving upstream status, headers, and body content as expected.
-- Treat streaming behavior as high risk. Small parser changes can silently break partial flushes or tool-call reconstruction.
-- Add or update tests in `internal/proxy/handler_test.go` whenever changing:
-  - SSE parsing
-  - known endpoint parsing
-  - body capture/truncation
-  - error handling
-  - logging schema
-- Prefer small, local changes. The codebase is compact and the core flow is easy to reason about end-to-end.
-- Avoid introducing heavy dependencies unless there is a clear payoff.
-
-## Safe Extension Areas
-
-Reasonable future changes include:
-
-- adding parser support for more upstream endpoint shapes
-- extending record fields in backward-compatible ways
-- improving error classification
-- making logging/output sinks configurable
-- adding targeted tests for new providers or edge cases
+- Transparent proxying for generic `/v1/*` routes.
+- `/v1/responses` request-size enforcement via `MAX_CAPTURE_BYTES`.
+- Immediate client streaming for SSE responses.
+- Logging only completed successful `response.completed` results.
+- Daily JSONL output plus zip archiving of older log files.
 
 ## High-Risk Areas
 
-Be extra careful in:
+Be careful in:
 
 - `internal/proxy/handler.go`
-- `internal/proxy/stream.go`
-- `internal/proxy/parse.go`
 - `internal/logging/writer.go`
 
-These files define the main request/response contract and the persisted dataset shape.
+These two files define nearly all externally visible behavior.
+
+Particular risks:
+
+- Reading request bodies can easily break forwarding if body reuse or content length is mishandled.
+- SSE parsing is intentionally lightweight and assumes line-oriented `event:` / `data:` framing.
+- The logger opens files on each write and mutates on-disk archive state; small changes can affect durability or test expectations.
+
+## Testing Guidance
+
+If you change proxy or logging behavior, update `internal/proxy/handler_test.go`.
+
+At minimum, add or adjust tests when modifying:
+
+- `/v1/responses` request validation
+- SSE event parsing
+- completion logging criteria
+- archive behavior
+- header forwarding
+- response passthrough semantics
+
+## Notes For Future Agents
+
+- Do not rely on old references to `internal/proxy/parse.go`, `internal/proxy/stream.go`, or `internal/proxy/types.go`; those files are not part of the current code layout.
+- Assume the source of truth is the code in `internal/proxy/handler.go` and `internal/logging/writer.go`, not previous project documentation.
+- Keep edits small and test-backed. The project is compact enough that end-to-end behavior is easy to reason about from a few files.

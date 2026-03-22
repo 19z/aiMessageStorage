@@ -3,20 +3,13 @@ package proxy
 import (
 	"bufio"
 	"bytes"
-	"context"
-	"encoding/base64"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
-	"mime"
-	"net"
 	"net/http"
-	"net/textproto"
 	"net/url"
 	"strings"
 	"time"
-	"unicode/utf8"
 
 	"github.com/gin-gonic/gin"
 
@@ -51,6 +44,15 @@ type Handler struct {
 	maxBytes int
 }
 
+type responseRequest struct {
+	Input any `json:"input"`
+}
+
+type responseEnvelope struct {
+	Type     string         `json:"type"`
+	Response map[string]any `json:"response"`
+}
+
 func NewHandler(options Options) *Handler {
 	upstream, _ := url.Parse(options.UpstreamBaseURL)
 
@@ -70,233 +72,164 @@ func NewHandler(options Options) *Handler {
 }
 
 func (h *Handler) Handle(c *gin.Context) {
-	start := time.Now()
-	requestTime := start.In(h.location)
-
-	requestBytes, err := io.ReadAll(c.Request.Body)
-	if err != nil {
-		h.writeClientError(c, http.StatusBadRequest, "read request body", err)
+	if c.Request.Method == http.MethodPost && c.Request.URL.Path == "/v1/responses" {
+		h.ResponseApiHandler(c)
 		return
 	}
-	c.Request.Body = io.NopCloser(bytes.NewReader(requestBytes))
 
-	targetURL := *h.upstream
-	targetURL.Path = joinURLPath(h.upstream.Path, c.Request.URL.Path)
-	targetURL.RawPath = targetURL.Path
-	targetURL.RawQuery = c.Request.URL.RawQuery
-
-	ctx, cancel := context.WithCancel(c.Request.Context())
-	defer cancel()
-
-	upstreamReq, err := http.NewRequestWithContext(ctx, c.Request.Method, targetURL.String(), bytes.NewReader(requestBytes))
+	resp, err := h.forward(c, nil)
 	if err != nil {
-		h.writeClientError(c, http.StatusInternalServerError, "build upstream request", err)
-		return
-	}
-	copyHeaders(upstreamReq.Header, c.Request.Header)
-	sanitizeRequestHeaders(upstreamReq.Header)
-	upstreamReq.Host = h.upstream.Host
-	if c.Request.ContentLength >= 0 {
-		upstreamReq.ContentLength = c.Request.ContentLength
-	}
-
-	resp, err := h.client.Do(upstreamReq)
-	if err != nil {
-		record := h.baseRecord(c, requestTime, requestBytes, nil, float64(time.Since(start).Milliseconds()))
-		record.Error = transportError(err)
-		h.logger.Enqueue(record)
-		h.writeGatewayError(c, err)
+		c.Status(http.StatusBadGateway)
 		return
 	}
 	defer resp.Body.Close()
 
 	copyResponseHeaders(c.Writer.Header(), resp.Header)
 	c.Status(resp.StatusCode)
-
-	if isStreamingResponse(resp.Header) {
-		h.handleStream(c, resp, requestBytes, requestTime, start)
-		return
-	}
-	h.handleBuffered(c, resp, requestBytes, requestTime, start)
+	_, _ = io.Copy(c.Writer, resp.Body)
 }
 
-func (h *Handler) handleBuffered(c *gin.Context, resp *http.Response, requestBytes []byte, requestTime, start time.Time) {
-	body, firstTokenMS, err := readAllWithFirstByte(resp.Body, start)
+func (h *Handler) ResponseApiHandler(c *gin.Context) {
+	capture := newBodyCapture(h.maxBytes)
+	resp, err := h.forward(c, io.TeeReader(c.Request.Body, capture))
 	if err != nil {
-		record := h.baseRecord(c, requestTime, requestBytes, nil, float64(time.Since(start).Milliseconds()))
-		record.StatusCode = resp.StatusCode
-		record.ResponseHeaders = cloneHeader(resp.Header)
-		record.Meta.ResponseContentType = resp.Header.Get("Content-Type")
-		record.FirstTokenMS = firstTokenMS
-		record.Error = transportError(err)
-		h.logger.Enqueue(record)
-		h.writeGatewayError(c, err)
+		c.Status(http.StatusBadGateway)
+		return
+	}
+	defer resp.Body.Close()
+
+	input, ok := parseCapturedInput(capture.Bytes(), capture.Overflowed())
+
+	copyResponseHeaders(c.Writer.Header(), resp.Header)
+	c.Status(resp.StatusCode)
+
+	if resp.StatusCode != http.StatusOK {
+		_, _ = io.Copy(c.Writer, resp.Body)
 		return
 	}
 
-	if _, err := c.Writer.Write(body); err != nil {
-		record := h.baseRecord(c, requestTime, requestBytes, body, float64(time.Since(start).Milliseconds()))
-		record.StatusCode = resp.StatusCode
-		record.ResponseHeaders = cloneHeader(resp.Header)
-		record.Meta.ResponseContentType = resp.Header.Get("Content-Type")
-		record.FirstTokenMS = firstTokenMS
-		record.Error = transportError(err)
-		h.logger.Enqueue(record)
+	if isEventStream(resp.Header) {
+		h.handleStreamingResponse(c, resp, input)
 		return
 	}
 
-	totalMS := float64(time.Since(start).Milliseconds())
-	record := h.baseRecord(c, requestTime, requestBytes, body, totalMS)
-	record.StatusCode = resp.StatusCode
-	record.ResponseHeaders = cloneHeader(resp.Header)
-	record.Meta.ResponseContentType = resp.Header.Get("Content-Type")
-	record.Meta.ParsingMode = bufferedModeForPath(c.Request.URL.Path)
-	record.FirstTokenMS = firstTokenMS
-	fillParsedFields(record, c.Request.URL.Path, requestBytes, body)
-	record.TokensPerSecond = computeTokensPerSecond(record.Usage, record.FirstTokenMS, record.TotalMS)
-	h.logger.Enqueue(record)
+	h.handleBufferedResponse(c, resp, input, ok)
 }
 
-func (h *Handler) handleStream(c *gin.Context, resp *http.Response, requestBytes []byte, requestTime, start time.Time) {
+func (h *Handler) handleBufferedResponse(c *gin.Context, resp *http.Response, input any, inputOK bool) {
+	body, err := io.ReadAll(io.LimitReader(resp.Body, int64(h.maxBytes)+1))
+	if err != nil {
+		return
+	}
+	if len(body) > h.maxBytes {
+		_, _ = c.Writer.Write(body[:h.maxBytes])
+		return
+	}
+
+	_, _ = c.Writer.Write(body)
+
+	if !inputOK {
+		return
+	}
+
+	record, ok := buildCompletedRecord(body, input)
+	if ok {
+		h.logger.Enqueue(record)
+	}
+}
+
+func (h *Handler) handleStreamingResponse(c *gin.Context, resp *http.Response, input any) {
 	flusher, ok := c.Writer.(http.Flusher)
 	if !ok {
-		h.writeClientError(c, http.StatusInternalServerError, "stream response", errors.New("response writer does not support flushing"))
+		_, _ = io.Copy(c.Writer, resp.Body)
 		return
 	}
 
-	capture := newStreamCapture(c.Request.URL.Path)
-	capture.ParsedInput = extractRequestInput(c.Request.URL.Path, decodeJSON(requestBytes))
 	reader := bufio.NewReader(resp.Body)
+	var eventName string
+	var dataLines []string
 
-	var streamErr error
 	for {
-		chunk, err := reader.ReadBytes('\n')
-		if len(chunk) > 0 {
-			capture.AppendRaw(chunk, h.maxBytes)
-			capture.MarkFirstToken(start)
-			capture.ProcessChunk(c.Request.URL.Path, chunk)
-
-			if _, writeErr := c.Writer.Write(chunk); writeErr != nil {
-				streamErr = writeErr
-				break
-			}
+		line, err := reader.ReadString('\n')
+		if len(line) > 0 {
+			_, _ = c.Writer.Write([]byte(line))
 			flusher.Flush()
+
+			trimmed := strings.TrimRight(line, "\r\n")
+			switch {
+			case strings.HasPrefix(trimmed, "event:"):
+				eventName = strings.TrimSpace(strings.TrimPrefix(trimmed, "event:"))
+			case strings.HasPrefix(trimmed, "data:"):
+				dataLines = append(dataLines, strings.TrimSpace(strings.TrimPrefix(trimmed, "data:")))
+			case trimmed == "":
+				if eventName == "response.completed" {
+					record, ok := buildCompletedRecord([]byte(strings.Join(dataLines, "\n")), input)
+					if ok {
+						h.logger.Enqueue(record)
+					}
+				}
+				eventName = ""
+				dataLines = dataLines[:0]
+			}
 		}
 
-		if errors.Is(err, io.EOF) {
-			break
-		}
 		if err != nil {
-			streamErr = err
-			break
+			return
 		}
 	}
-
-	totalMS := float64(time.Since(start).Milliseconds())
-	record := h.baseRecord(c, requestTime, requestBytes, capture.Raw, totalMS)
-	record.StatusCode = resp.StatusCode
-	record.Stream = true
-	record.ResponseHeaders = cloneHeader(resp.Header)
-	record.Meta.ResponseContentType = resp.Header.Get("Content-Type")
-	record.Meta.ParsingMode = capture.ParsingMode
-	record.Model = capture.Model
-	record.Input = capture.ParsedInput
-	record.Reasoning = capture.ParsedReasoning
-	record.Output = capture.ParsedOutput
-	record.Tools = capture.ParsedTools
-	record.Usage = capture.ParsedUsage
-	record.Error = capture.ParsedError
-	record.FirstTokenMS = capture.FirstTokenMS
-	if streamErr != nil {
-		record.Error = mergeErrors(record.Error, transportError(streamErr))
-	}
-	record.TokensPerSecond = computeTokensPerSecond(record.Usage, record.FirstTokenMS, record.TotalMS)
-	h.logger.Enqueue(record)
 }
 
-func (h *Handler) baseRecord(c *gin.Context, requestTime time.Time, requestBytes, responseBytes []byte, totalMS float64) *TrainingRecord {
-	record := &TrainingRecord{
-		RequestTime:    requestTime.Format(time.RFC3339Nano),
-		Method:         c.Request.Method,
-		Endpoint:       endpointWithQuery(c.Request.URL),
-		StatusCode:     http.StatusOK,
-		Stream:         false,
-		RequestHeaders: cloneHeader(c.Request.Header),
-		Input:          nil,
-		Reasoning:      nil,
-		Output:         nil,
-		Tools:          nil,
-		Usage:          nil,
-		Error:          nil,
-		TotalMS:        totalMS,
-		Meta: RecordMeta{
-			UpstreamBaseURL:       h.upstream.String(),
-			RequestContentType:    c.Request.Header.Get("Content-Type"),
-			CapturedRequestBytes:  min(len(requestBytes), h.maxBytes),
-			CapturedResponseBytes: min(len(responseBytes), h.maxBytes),
-			CompletedAt:           time.Now().In(h.location).Format(time.RFC3339Nano),
-			DurationSource:        "wall_clock",
-			ParsingMode:           "raw_only",
-		},
+func buildCompletedRecord(body []byte, input any) (map[string]any, bool) {
+	var envelope responseEnvelope
+	if err := json.Unmarshal(body, &envelope); err != nil {
+		return nil, false
+	}
+	if envelope.Type != "response.completed" || envelope.Response == nil {
+		return nil, false
+	}
+	if status, _ := envelope.Response["status"].(string); status != "completed" {
+		return nil, false
+	}
+	if errValue, exists := envelope.Response["error"]; exists && errValue != nil {
+		return nil, false
 	}
 
-	reqCapture := captureBody(requestBytes, h.maxBytes)
-	record.RawRequestBody = reqCapture.Text
-	record.RawRequestBodyBase64 = reqCapture.Base64
-	record.RawRequestBodyEncoding = reqCapture.Encoding
-	record.Meta.RequestBodyTruncated = reqCapture.Truncated
-
-	respCapture := captureBody(responseBytes, h.maxBytes)
-	record.RawResponseBody = respCapture.Text
-	record.RawResponseBodyBase64 = respCapture.Base64
-	record.RawResponseBodyEncoding = respCapture.Encoding
-	record.Meta.ResponseBodyTruncated = respCapture.Truncated
-
-	return record
+	envelope.Response["input"] = input
+	return map[string]any{
+		"type":     envelope.Type,
+		"response": envelope.Response,
+	}, true
 }
 
-func (h *Handler) writeClientError(c *gin.Context, status int, action string, err error) {
-	c.JSON(status, gin.H{
-		"error": gin.H{
-			"type":    "proxy_error",
-			"message": fmt.Sprintf("%s: %v", action, err),
-		},
-	})
+func (h *Handler) forward(c *gin.Context, body io.Reader) (*http.Response, error) {
+	target := *h.upstream
+	target.Path = joinURLPath(h.upstream.Path, c.Request.URL.Path)
+	target.RawPath = ""
+	target.RawQuery = c.Request.URL.RawQuery
+
+	if body == nil {
+		body = c.Request.Body
+	}
+
+	req, err := http.NewRequestWithContext(c.Request.Context(), c.Request.Method, target.String(), body)
+	if err != nil {
+		return nil, fmt.Errorf("build upstream request: %w", err)
+	}
+
+	copyRequestHeaders(req.Header, c.Request.Header)
+	req.Host = h.upstream.Host
+	req.ContentLength = c.Request.ContentLength
+
+	resp, err := h.client.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("call upstream: %w", err)
+	}
+	return resp, nil
 }
 
-func (h *Handler) writeGatewayError(c *gin.Context, err error) {
-	c.JSON(http.StatusBadGateway, gin.H{
-		"error": gin.H{
-			"type":    "upstream_error",
-			"message": err.Error(),
-		},
-	})
-}
-
-func copyHeaders(dst, src http.Header) {
+func copyRequestHeaders(dst, src http.Header) {
 	for key, values := range src {
-		for _, value := range values {
-			dst.Add(key, value)
-		}
-	}
-}
-
-func sanitizeRequestHeaders(header http.Header) {
-	header.Del("Host")
-	if connection := header.Get("Connection"); connection != "" {
-		for _, name := range strings.Split(connection, ",") {
-			header.Del(strings.TrimSpace(name))
-		}
-	}
-	for key := range hopByHopHeaders {
-		header.Del(key)
-	}
-}
-
-func copyResponseHeaders(dst, src http.Header) {
-	for key, values := range src {
-		canonical := textproto.CanonicalMIMEHeaderKey(key)
-		if _, skip := hopByHopHeaders[canonical]; skip {
+		if _, skip := hopByHopHeaders[http.CanonicalHeaderKey(key)]; skip {
 			continue
 		}
 		dst.Del(key)
@@ -306,172 +239,80 @@ func copyResponseHeaders(dst, src http.Header) {
 	}
 }
 
-func cloneHeader(header http.Header) map[string][]string {
-	out := make(map[string][]string, len(header))
-	for key, values := range header {
-		copied := make([]string, len(values))
-		copy(copied, values)
-		out[key] = copied
+func copyResponseHeaders(dst, src http.Header) {
+	for key, values := range src {
+		if _, skip := hopByHopHeaders[http.CanonicalHeaderKey(key)]; skip {
+			continue
+		}
+		dst.Del(key)
+		for _, value := range values {
+			dst.Add(key, value)
+		}
 	}
-	return out
 }
 
-func joinURLPath(basePath, requestPath string) string {
-	switch {
-	case basePath == "":
-		return requestPath
-	case requestPath == "":
+func joinURLPath(basePath, reqPath string) string {
+	basePath = strings.TrimSuffix(basePath, "/")
+	if reqPath == "" {
 		return basePath
-	case strings.HasSuffix(basePath, "/") && strings.HasPrefix(requestPath, "/"):
-		return basePath + strings.TrimPrefix(requestPath, "/")
-	case strings.HasSuffix(basePath, "/") || strings.HasPrefix(requestPath, "/"):
-		return basePath + requestPath
-	default:
-		return basePath + "/" + requestPath
 	}
+	if !strings.HasPrefix(reqPath, "/") {
+		reqPath = "/" + reqPath
+	}
+	return basePath + reqPath
 }
 
-func endpointWithQuery(u *url.URL) string {
-	if u.RawQuery == "" {
-		return u.Path
-	}
-	return u.Path + "?" + u.RawQuery
+func isEventStream(header http.Header) bool {
+	return strings.Contains(strings.ToLower(header.Get("Content-Type")), "text/event-stream")
 }
 
-func isStreamingResponse(header http.Header) bool {
-	contentType := header.Get("Content-Type")
-	mediaType, _, _ := mime.ParseMediaType(contentType)
-	return mediaType == "text/event-stream"
+type bodyCapture struct {
+	buf      bytes.Buffer
+	limit    int
+	overflow bool
 }
 
-func readAllWithFirstByte(reader io.Reader, start time.Time) ([]byte, *float64, error) {
-	var (
-		buf   bytes.Buffer
-		first *float64
-		tmp   = make([]byte, 32*1024)
-	)
-
-	for {
-		n, err := reader.Read(tmp)
-		if n > 0 {
-			if first == nil {
-				ms := float64(time.Since(start).Milliseconds())
-				first = &ms
-			}
-			if _, writeErr := buf.Write(tmp[:n]); writeErr != nil {
-				return nil, first, writeErr
-			}
-		}
-		if errors.Is(err, io.EOF) {
-			return buf.Bytes(), first, nil
-		}
-		if err != nil {
-			return nil, first, err
-		}
-	}
+func newBodyCapture(limit int) *bodyCapture {
+	return &bodyCapture{limit: limit}
 }
 
-func captureBody(data []byte, maxBytes int) bodyCapture {
-	if len(data) == 0 {
-		return bodyCapture{}
+func (c *bodyCapture) Write(p []byte) (int, error) {
+	if c.overflow {
+		return len(p), nil
 	}
 
-	limited := data
-	truncated := false
-	if len(limited) > maxBytes {
-		limited = limited[:maxBytes]
-		truncated = true
+	remaining := c.limit + 1 - c.buf.Len()
+	if remaining <= 0 {
+		c.overflow = true
+		return len(p), nil
 	}
-	if utf8.Valid(limited) {
-		text := string(limited)
-		return bodyCapture{Text: &text, Truncated: truncated}
+
+	if len(p) > remaining {
+		p = p[:remaining]
+		c.overflow = true
 	}
-	return bodyCapture{
-		Base64:    base64.StdEncoding.EncodeToString(limited),
-		Encoding:  "base64",
-		Truncated: truncated,
-	}
+
+	_, _ = c.buf.Write(p)
+	return len(p), nil
 }
 
-func transportError(err error) any {
-	if err == nil {
-		return nil
-	}
-
-	var netErr net.Error
-	if errors.As(err, &netErr) {
-		return map[string]any{
-			"type":      "network_error",
-			"message":   err.Error(),
-			"timeout":   netErr.Timeout(),
-			"temporary": netErr.Temporary(),
-		}
-	}
-	return map[string]any{
-		"type":    "proxy_error",
-		"message": err.Error(),
-	}
+func (c *bodyCapture) Bytes() []byte {
+	return c.buf.Bytes()
 }
 
-func mergeErrors(left, right any) any {
-	switch {
-	case left == nil:
-		return right
-	case right == nil:
-		return left
-	default:
-		return []any{left, right}
-	}
+func (c *bodyCapture) Overflowed() bool {
+	return c.overflow || c.buf.Len() > c.limit
 }
 
-func computeTokensPerSecond(usage any, firstTokenMS *float64, totalMS float64) *float64 {
-	if usage == nil || firstTokenMS == nil {
-		return nil
+func parseCapturedInput(body []byte, overflowed bool) (any, bool) {
+	if overflowed {
+		return nil, false
 	}
-	outputTokens, ok := extractOutputTokens(usage)
-	if !ok {
-		return nil
-	}
-	activeMS := totalMS - *firstTokenMS
-	if activeMS < 1 {
-		activeMS = 1
-	}
-	value := float64(outputTokens) / (activeMS / 1000.0)
-	return &value
-}
 
-func extractOutputTokens(usage any) (int64, bool) {
-	usageMap, ok := usage.(map[string]any)
-	if !ok {
-		return 0, false
+	var parsedRequest responseRequest
+	if err := json.Unmarshal(body, &parsedRequest); err != nil {
+		return nil, false
 	}
-	for _, key := range []string{"output_tokens", "completion_tokens"} {
-		if value, ok := usageMap[key]; ok {
-			return coerceInt64(value)
-		}
-	}
-	return 0, false
-}
 
-func coerceInt64(value any) (int64, bool) {
-	switch typed := value.(type) {
-	case int64:
-		return typed, true
-	case int:
-		return int64(typed), true
-	case float64:
-		return int64(typed), true
-	case json.Number:
-		number, err := typed.Int64()
-		return number, err == nil
-	default:
-		return 0, false
-	}
-}
-
-func min(a, b int) int {
-	if a < b {
-		return a
-	}
-	return b
+	return parsedRequest.Input, true
 }
