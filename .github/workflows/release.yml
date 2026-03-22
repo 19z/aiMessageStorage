@@ -14,28 +14,6 @@ env:
 jobs:
   build:
     runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - goos: linux
-            goarch: amd64
-            archive: tar.gz
-          - goos: linux
-            goarch: arm64
-            archive: tar.gz
-          - goos: darwin
-            goarch: amd64
-            archive: tar.gz
-          - goos: darwin
-            goarch: arm64
-            archive: tar.gz
-          - goos: windows
-            goarch: amd64
-            archive: zip
-          - goos: windows
-            goarch: arm64
-            archive: zip
 
     steps:
       - name: Checkout
@@ -47,66 +25,54 @@ jobs:
           go-version-file: go.mod
           cache: true
 
+      - name: Download dependencies
+        run: go mod download
+
       - name: Test
-        if: matrix.goos == 'linux' && matrix.goarch == 'amd64'
         run: go test ./...
 
-      - name: Build package
+      - name: Build packages
         shell: bash
         env:
-          GOOS: ${{ matrix.goos }}
-          GOARCH: ${{ matrix.goarch }}
-          ARCHIVE_TYPE: ${{ matrix.archive }}
           VERSION: ${{ github.ref_name }}
         run: |
           set -euo pipefail
 
           mkdir -p dist
 
-          ext=""
-          if [ "$GOOS" = "windows" ]; then
-            ext=".exe"
-          fi
+          while read -r goos goarch archive_type; do
+            ext=""
+            if [ "$goos" = "windows" ]; then
+              ext=".exe"
+            fi
 
-          binary_name="${APP_NAME}${ext}"
-          package_root="${APP_NAME}_${VERSION}_${GOOS}_${GOARCH}"
-          staging_dir="dist/${package_root}"
+            binary_name="${APP_NAME}${ext}"
+            package_root="${APP_NAME}_${VERSION}_${goos}_${goarch}"
+            staging_dir="dist/${package_root}"
 
-          mkdir -p "${staging_dir}"
+            mkdir -p "${staging_dir}"
 
-          CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o "${staging_dir}/${binary_name}" .
+            GOOS="$goos" GOARCH="$goarch" CGO_ENABLED=0 \
+              go build -trimpath -ldflags="-s -w" -o "${staging_dir}/${binary_name}" .
 
-          if [ "$ARCHIVE_TYPE" = "zip" ]; then
-            (
-              cd dist
-              zip -r "${package_root}.zip" "${package_root}"
-            )
-          else
-            tar -C dist -czf "dist/${package_root}.tar.gz" "${package_root}"
-          fi
+            if [ "$archive_type" = "zip" ]; then
+              (
+                cd dist
+                zip -r "${package_root}.zip" "${package_root}"
+              )
+            else
+              tar -C dist -czf "dist/${package_root}.tar.gz" "${package_root}"
+            fi
 
-          rm -rf "${staging_dir}"
-
-      - name: Upload package artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: release-${{ matrix.goos }}-${{ matrix.goarch }}
-          path: |
-            dist/*.tar.gz
-            dist/*.zip
-          if-no-files-found: error
-
-  release:
-    runs-on: ubuntu-latest
-    needs: build
-
-    steps:
-      - name: Download build artifacts
-        uses: actions/download-artifact@v4
-        with:
-          path: dist
-          pattern: release-*
-          merge-multiple: true
+            rm -rf "${staging_dir}"
+          done <<'TARGETS'
+          linux amd64 tar.gz
+          linux arm64 tar.gz
+          darwin amd64 tar.gz
+          darwin arm64 tar.gz
+          windows amd64 zip
+          windows arm64 zip
+          TARGETS
 
       - name: Generate checksums
         shell: bash
