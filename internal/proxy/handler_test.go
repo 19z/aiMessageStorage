@@ -1,6 +1,7 @@
 package proxy
 
 import (
+	"archive/tar"
 	"archive/zip"
 	"bufio"
 	"bytes"
@@ -15,6 +16,7 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
+	"github.com/ulikunitz/xz"
 
 	"ai-message-cache/internal/logging"
 )
@@ -198,26 +200,43 @@ func TestWriterArchivesHistoricalFiles(t *testing.T) {
 	assertNoError(t, writer.Close())
 	assertFileMissing(t, oldPath)
 
-	reader, err := zip.OpenReader(filepath.Join(dir, "history.zip"))
-	assertNoError(t, err)
-	defer reader.Close()
+	archivedFiles := readTarXZArchiveEntries(t, filepath.Join(dir, "history.tar.xz"))
+	assertEqual(t, "{\"old\":true}\n", string(archivedFiles[oldFilename]))
+}
 
-	var found bool
-	for _, file := range reader.File {
-		if file.Name != oldFilename {
-			continue
-		}
-		rc, err := file.Open()
-		assertNoError(t, err)
-		content, err := io.ReadAll(rc)
-		_ = rc.Close()
-		assertNoError(t, err)
-		assertEqual(t, "{\"old\":true}\n", string(content))
-		found = true
-	}
-	if !found {
-		t.Fatalf("expected %s to be archived", oldFilename)
-	}
+func TestWriterMigratesLegacyZipArchive(t *testing.T) {
+	dir := t.TempDir()
+	location := time.FixedZone("UTC+8", 8*60*60)
+	writer, err := logging.NewWriter(logging.Options{
+		Dir:       dir,
+		Location:  location,
+		QueueSize: 4,
+	})
+	assertNoError(t, err)
+
+	legacyFilename := "2026-03-20.jsonl"
+	oldFilename := time.Now().In(location).Add(-24*time.Hour).Format("2006-01-02") + ".jsonl"
+
+	var zipBuffer bytes.Buffer
+	zipWriter := zip.NewWriter(&zipBuffer)
+	entryWriter, err := zipWriter.Create(legacyFilename)
+	assertNoError(t, err)
+	_, err = entryWriter.Write([]byte("{\"legacy\":true}\n"))
+	assertNoError(t, err)
+	assertNoError(t, zipWriter.Close())
+	assertNoError(t, os.WriteFile(filepath.Join(dir, "history.zip"), zipBuffer.Bytes(), 0o644))
+
+	oldPath := filepath.Join(dir, oldFilename)
+	assertNoError(t, os.WriteFile(oldPath, []byte("{\"old\":true}\n"), 0o644))
+
+	assertNoError(t, writer.WriteSync(map[string]any{"new": true}))
+	assertNoError(t, writer.Close())
+	assertFileMissing(t, filepath.Join(dir, "history.zip"))
+	assertFileMissing(t, oldPath)
+
+	archivedFiles := readTarXZArchiveEntries(t, filepath.Join(dir, "history.tar.xz"))
+	assertEqual(t, "{\"legacy\":true}\n", string(archivedFiles[legacyFilename]))
+	assertEqual(t, "{\"old\":true}\n", string(archivedFiles[oldFilename]))
 }
 
 func newResponseEngine(upstreamURL string, logger *logging.Writer) *gin.Engine {
@@ -273,6 +292,30 @@ func assertNoLogFiles(t *testing.T, dir string) {
 	assertNoError(t, err)
 	if len(matches) != 0 {
 		t.Fatalf("expected no log files, got %d", len(matches))
+	}
+}
+
+func readTarXZArchiveEntries(t *testing.T, path string) map[string][]byte {
+	t.Helper()
+
+	file, err := os.Open(path)
+	assertNoError(t, err)
+	defer file.Close()
+
+	xzReader, err := xz.NewReader(file)
+	assertNoError(t, err)
+
+	tarReader := tar.NewReader(xzReader)
+	entries := map[string][]byte{}
+	for {
+		header, err := tarReader.Next()
+		if err == io.EOF {
+			return entries
+		}
+		assertNoError(t, err)
+		content, err := io.ReadAll(tarReader)
+		assertNoError(t, err)
+		entries[header.Name] = content
 	}
 }
 

@@ -1,6 +1,7 @@
 package logging
 
 import (
+	"archive/tar"
 	"archive/zip"
 	"bytes"
 	"encoding/json"
@@ -8,9 +9,12 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/ulikunitz/xz"
 )
 
 type Options struct {
@@ -27,6 +31,11 @@ type Writer struct {
 	once     sync.Once
 	mu       sync.Mutex
 }
+
+const (
+	currentArchiveName = "history.tar.xz"
+	legacyArchiveName  = "history.zip"
+)
 
 func NewWriter(options Options) (*Writer, error) {
 	if err := os.MkdirAll(options.Dir, 0o755); err != nil {
@@ -109,7 +118,7 @@ func (w *Writer) archiveHistoricalFiles(currentFilename string) error {
 			continue
 		}
 		name := entry.Name()
-		if name == currentFilename || name == "history.zip" || !strings.HasSuffix(name, ".jsonl") {
+		if name == currentFilename || name == currentArchiveName || name == legacyArchiveName || !strings.HasSuffix(name, ".jsonl") {
 			continue
 		}
 		historical = append(historical, name)
@@ -118,33 +127,10 @@ func (w *Writer) archiveHistoricalFiles(currentFilename string) error {
 		return nil
 	}
 
-	archivePath := filepath.Join(w.dir, "history.zip")
-	archivedFiles := map[string][]byte{}
-
-	if _, err := os.Stat(archivePath); err == nil {
-		reader, err := zip.OpenReader(archivePath)
-		if err != nil {
-			return fmt.Errorf("open archive: %w", err)
-		}
-		for _, file := range reader.File {
-			rc, err := file.Open()
-			if err != nil {
-				_ = reader.Close()
-				return fmt.Errorf("open archive entry: %w", err)
-			}
-			data, err := io.ReadAll(rc)
-			_ = rc.Close()
-			if err != nil {
-				_ = reader.Close()
-				return fmt.Errorf("read archive entry: %w", err)
-			}
-			archivedFiles[file.Name] = data
-		}
-		if err := reader.Close(); err != nil {
-			return fmt.Errorf("close archive: %w", err)
-		}
-	} else if !os.IsNotExist(err) {
-		return fmt.Errorf("stat archive: %w", err)
+	archivePath := filepath.Join(w.dir, currentArchiveName)
+	archivedFiles, legacyArchivePath, err := w.loadArchivedFiles(archivePath)
+	if err != nil {
+		return err
 	}
 
 	for _, name := range historical {
@@ -155,25 +141,8 @@ func (w *Writer) archiveHistoricalFiles(currentFilename string) error {
 		archivedFiles[name] = data
 	}
 
-	var archiveBuffer bytes.Buffer
-	archiveWriter := zip.NewWriter(&archiveBuffer)
-	for name, data := range archivedFiles {
-		entryWriter, err := archiveWriter.Create(name)
-		if err != nil {
-			_ = archiveWriter.Close()
-			return fmt.Errorf("create archive entry: %w", err)
-		}
-		if _, err := entryWriter.Write(data); err != nil {
-			_ = archiveWriter.Close()
-			return fmt.Errorf("write archive entry: %w", err)
-		}
-	}
-	if err := archiveWriter.Close(); err != nil {
-		return fmt.Errorf("close archive writer: %w", err)
-	}
-
-	if err := os.WriteFile(archivePath, archiveBuffer.Bytes(), 0o644); err != nil {
-		return fmt.Errorf("write archive: %w", err)
+	if err := writeTarXZArchive(archivePath, archivedFiles); err != nil {
+		return err
 	}
 
 	for _, name := range historical {
@@ -181,6 +150,138 @@ func (w *Writer) archiveHistoricalFiles(currentFilename string) error {
 			return fmt.Errorf("remove archived log: %w", err)
 		}
 	}
+	if legacyArchivePath != "" {
+		if err := os.Remove(legacyArchivePath); err != nil && !os.IsNotExist(err) {
+			return fmt.Errorf("remove legacy archive: %w", err)
+		}
+	}
 
+	return nil
+}
+
+func (w *Writer) loadArchivedFiles(archivePath string) (map[string][]byte, string, error) {
+	if _, err := os.Stat(archivePath); err == nil {
+		archivedFiles, err := readTarXZArchive(archivePath)
+		if err != nil {
+			return nil, "", fmt.Errorf("open archive: %w", err)
+		}
+		return archivedFiles, "", nil
+	} else if !os.IsNotExist(err) {
+		return nil, "", fmt.Errorf("stat archive: %w", err)
+	}
+
+	legacyArchivePath := filepath.Join(w.dir, legacyArchiveName)
+	if _, err := os.Stat(legacyArchivePath); err == nil {
+		archivedFiles, err := readZipArchive(legacyArchivePath)
+		if err != nil {
+			return nil, "", fmt.Errorf("open legacy archive: %w", err)
+		}
+		return archivedFiles, legacyArchivePath, nil
+	} else if !os.IsNotExist(err) {
+		return nil, "", fmt.Errorf("stat legacy archive: %w", err)
+	}
+
+	return map[string][]byte{}, "", nil
+}
+
+func readTarXZArchive(path string) (map[string][]byte, error) {
+	file, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer file.Close()
+
+	xzReader, err := xz.NewReader(file)
+	if err != nil {
+		return nil, err
+	}
+
+	tarReader := tar.NewReader(xzReader)
+	archivedFiles := map[string][]byte{}
+	for {
+		header, err := tarReader.Next()
+		if err == io.EOF {
+			return archivedFiles, nil
+		}
+		if err != nil {
+			return nil, err
+		}
+		if header.Typeflag != tar.TypeReg {
+			continue
+		}
+		data, err := io.ReadAll(tarReader)
+		if err != nil {
+			return nil, err
+		}
+		archivedFiles[header.Name] = data
+	}
+}
+
+func readZipArchive(path string) (map[string][]byte, error) {
+	reader, err := zip.OpenReader(path)
+	if err != nil {
+		return nil, err
+	}
+	defer reader.Close()
+
+	archivedFiles := map[string][]byte{}
+	for _, file := range reader.File {
+		rc, err := file.Open()
+		if err != nil {
+			return nil, err
+		}
+		data, err := io.ReadAll(rc)
+		_ = rc.Close()
+		if err != nil {
+			return nil, err
+		}
+		archivedFiles[file.Name] = data
+	}
+	return archivedFiles, nil
+}
+
+func writeTarXZArchive(path string, archivedFiles map[string][]byte) error {
+	var archiveBuffer bytes.Buffer
+
+	xzWriter, err := xz.NewWriter(&archiveBuffer)
+	if err != nil {
+		return fmt.Errorf("create xz writer: %w", err)
+	}
+	tarWriter := tar.NewWriter(xzWriter)
+
+	names := make([]string, 0, len(archivedFiles))
+	for name := range archivedFiles {
+		names = append(names, name)
+	}
+	slices.Sort(names)
+
+	for _, name := range names {
+		data := archivedFiles[name]
+		header := &tar.Header{
+			Name: name,
+			Mode: 0o644,
+			Size: int64(len(data)),
+		}
+		if err := tarWriter.WriteHeader(header); err != nil {
+			_ = tarWriter.Close()
+			_ = xzWriter.Close()
+			return fmt.Errorf("create archive entry: %w", err)
+		}
+		if _, err := tarWriter.Write(data); err != nil {
+			_ = tarWriter.Close()
+			_ = xzWriter.Close()
+			return fmt.Errorf("write archive entry: %w", err)
+		}
+	}
+	if err := tarWriter.Close(); err != nil {
+		_ = xzWriter.Close()
+		return fmt.Errorf("close tar writer: %w", err)
+	}
+	if err := xzWriter.Close(); err != nil {
+		return fmt.Errorf("close xz writer: %w", err)
+	}
+	if err := os.WriteFile(path, archiveBuffer.Bytes(), 0o644); err != nil {
+		return fmt.Errorf("write archive: %w", err)
+	}
 	return nil
 }
