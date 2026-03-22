@@ -118,42 +118,46 @@ func (h *Handler) ResponseApiHandler(c *gin.Context) {
 }
 
 func (h *Handler) handleBufferedResponse(c *gin.Context, resp *http.Response, input any, inputOK bool) {
-	contentEncoding := resp.Header.Get("Content-Encoding")
-	var reader io.ReadCloser
-	if strings.Contains(strings.ToLower(contentEncoding), "gzip") {
-		// Decompress gzip content
-		gzipReader, err := gzip.NewReader(resp.Body)
-		if err != nil {
-			return
-		}
-		defer gzipReader.Close()
-		reader = gzipReader
-	} else {
-		reader = resp.Body
-	}
-	body, err := io.ReadAll(io.LimitReader(reader, int64(h.maxBytes)+1))
+	rawBody, err := io.ReadAll(resp.Body)
 	if err != nil {
 		return
 	}
-	if len(body) > h.maxBytes {
-		_, _ = c.Writer.Write(body[:h.maxBytes])
-		return
-	}
 
-	_, _ = c.Writer.Write(body)
+	_, _ = c.Writer.Write(rawBody)
 
 	if !inputOK {
 		return
 	}
 
-	//record, ok := buildCompletedRecord(body, input)
-	var record = make(map[string]any)
-	err = json.Unmarshal(body, &record)
-	if err != nil {
+	body, ok := decodeBufferedBodyForLogging(rawBody, resp.Header.Get("Content-Encoding"), h.maxBytes)
+	if !ok {
+		return
+	}
+
+	var record map[string]any
+	if err := json.Unmarshal(body, &record); err != nil {
 		return
 	}
 	record["input"] = input
 	h.logger.Enqueue(record)
+}
+
+func decodeBufferedBodyForLogging(rawBody []byte, contentEncoding string, maxBytes int) ([]byte, bool) {
+	reader := io.Reader(bytes.NewReader(rawBody))
+	if strings.Contains(strings.ToLower(contentEncoding), "gzip") {
+		gzipReader, err := gzip.NewReader(reader)
+		if err != nil {
+			return nil, false
+		}
+		defer gzipReader.Close()
+		reader = gzipReader
+	}
+
+	body, err := io.ReadAll(io.LimitReader(reader, int64(maxBytes)+1))
+	if err != nil || len(body) > maxBytes {
+		return nil, false
+	}
+	return body, true
 }
 
 func (h *Handler) handleStreamingResponse(c *gin.Context, resp *http.Response, input any) {

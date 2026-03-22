@@ -5,6 +5,7 @@ import (
 	"archive/zip"
 	"bufio"
 	"bytes"
+	"compress/gzip"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -68,7 +69,7 @@ func TestResponseApiHandlerLogsBufferedSuccess(t *testing.T) {
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		assertEqual(t, "/v1/responses", r.URL.Path)
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"type":"response.completed","response":{"id":"resp_1","status":"completed","error":null,"output":[{"type":"message"}]}}`))
+		_, _ = w.Write([]byte(`{"id":"resp_1","status":"completed","error":null,"output":[{"type":"message"}]}`))
 	}))
 	defer upstream.Close()
 
@@ -84,13 +85,45 @@ func TestResponseApiHandlerLogsBufferedSuccess(t *testing.T) {
 	assertNoError(t, logger.Close())
 
 	record := readSingleLogRecord(t, logger.Dir())
-	assertEqual(t, "response.completed", record["type"])
-	response := record["response"].(map[string]any)
-	assertEqual(t, "resp_1", response["id"])
-	assertEqual(t, "completed", response["status"])
-	if response["input"] == nil {
+	assertEqual(t, "resp_1", record["id"])
+	assertEqual(t, "completed", record["status"])
+	if record["input"] == nil {
 		t.Fatalf("expected input to be logged")
 	}
+}
+
+func TestResponseApiHandlerForwardsGzipBodyAndLogsDecodedPayload(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	var gzipBody bytes.Buffer
+	gzipWriter := gzip.NewWriter(&gzipBody)
+	_, err := gzipWriter.Write([]byte(`{"id":"resp_gzip","status":"completed","error":null,"output":[{"type":"message"}]}`))
+	assertNoError(t, err)
+	assertNoError(t, gzipWriter.Close())
+
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("Content-Encoding", "gzip")
+		_, _ = w.Write(gzipBody.Bytes())
+	}))
+	defer upstream.Close()
+
+	logger := newTestLogger(t)
+	engine := newResponseEngine(upstream.URL, logger)
+
+	req := httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(`{"input":"hello gzip"}`))
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+
+	engine.ServeHTTP(rec, req)
+	assertEqual(t, http.StatusOK, rec.Code)
+	assertEqual(t, "gzip", rec.Header().Get("Content-Encoding"))
+	assertEqual(t, gzipBody.String(), rec.Body.String())
+	assertNoError(t, logger.Close())
+
+	record := readSingleLogRecord(t, logger.Dir())
+	assertEqual(t, "resp_gzip", record["id"])
+	assertEqual(t, "hello gzip", record["input"])
 }
 
 func TestResponseApiHandlerLogsStreamingCompletedEvent(t *testing.T) {
@@ -121,9 +154,8 @@ func TestResponseApiHandlerLogsStreamingCompletedEvent(t *testing.T) {
 	assertNoError(t, logger.Close())
 
 	record := readSingleLogRecord(t, logger.Dir())
-	response := record["response"].(map[string]any)
-	assertEqual(t, "resp_stream", response["id"])
-	assertEqual(t, "hello", response["input"])
+	assertEqual(t, "resp_stream", record["id"])
+	assertEqual(t, "hello", record["input"])
 }
 
 func TestResponseApiHandlerSkipsFailedOrInvalidResponses(t *testing.T) {
@@ -180,6 +212,43 @@ func TestResponseApiHandlerSkipsFailedOrInvalidResponses(t *testing.T) {
 			assertNoLogFiles(t, logger.Dir())
 		})
 	}
+}
+
+func TestResponseApiHandlerDoesNotTruncateClientResponseWhenCaptureLimitExceeded(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	fullBody := `{"type":"response.completed","response":{"id":"resp_large","status":"completed","error":null,"output":[{"type":"message","text":"` + strings.Repeat("x", 256) + `"}]}}`
+	fullBody = `{"id":"resp_large","status":"completed","error":null,"output":[{"type":"message","text":"` + strings.Repeat("x", 256) + `"}]}`
+
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(fullBody))
+	}))
+	defer upstream.Close()
+
+	logger := newTestLogger(t)
+	defer func() { _ = logger.Close() }()
+
+	handler := NewHandler(Options{
+		UpstreamBaseURL: upstream.URL,
+		Timeout:         5 * time.Second,
+		MaxCaptureBytes: 32,
+		Location:        time.UTC,
+		Logger:          logger,
+	})
+
+	engine := gin.New()
+	engine.Any("/v1/*path", handler.Handle)
+
+	req := httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(`{"input":"hello"}`))
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+
+	engine.ServeHTTP(rec, req)
+
+	assertEqual(t, http.StatusOK, rec.Code)
+	assertEqual(t, fullBody, rec.Body.String())
+	assertNoLogFiles(t, logger.Dir())
 }
 
 func TestWriterArchivesHistoricalFiles(t *testing.T) {
