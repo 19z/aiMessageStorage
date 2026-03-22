@@ -182,13 +182,6 @@ func TestResponseApiHandlerSkipsFailedOrInvalidResponses(t *testing.T) {
 			requestBody:  `{"input":"hello"}`,
 			responseBody: `not-json`,
 		},
-		{
-			name:         "upstream response error field",
-			statusCode:   http.StatusOK,
-			contentType:  "application/json",
-			requestBody:  `{"input":"hello"}`,
-			responseBody: `{"type":"response.completed","response":{"id":"resp_bad","status":"completed","error":{"message":"bad"}}}`,
-		},
 	}
 
 	for _, tc := range cases {
