@@ -1,7 +1,9 @@
 package config
 
 import (
+	"flag"
 	"fmt"
+	"io"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -29,6 +31,10 @@ type Config struct {
 }
 
 func Load() (Config, error) {
+	return LoadFromArgs(os.Args[1:])
+}
+
+func LoadFromArgs(args []string) (Config, error) {
 	cfg := Config{
 		UpstreamBaseURL: os.Getenv("UPSTREAM_BASE_URL"),
 		ListenAddr:      getenvOrDefault("LISTEN_ADDR", defaultListenAddr),
@@ -37,6 +43,23 @@ func Load() (Config, error) {
 		RequestTimeout:  defaultTimeout,
 		LogQueueSize:    defaultLogQueueSize,
 		MaxCaptureBytes: defaultMaxCapture,
+	}
+
+	fs := flag.NewFlagSet("ai-message-cache", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	fs.StringVar(&cfg.ListenAddr, "listen", cfg.ListenAddr, "server listen address")
+
+	if err := fs.Parse(args); err != nil {
+		return Config{}, fmt.Errorf("parse args: %w", err)
+	}
+
+	remainingArgs := fs.Args()
+	switch len(remainingArgs) {
+	case 0:
+	case 1:
+		cfg.UpstreamBaseURL = remainingArgs[0]
+	default:
+		return Config{}, fmt.Errorf("unexpected positional arguments: %v", remainingArgs[1:])
 	}
 
 	if cfg.UpstreamBaseURL == "" {
